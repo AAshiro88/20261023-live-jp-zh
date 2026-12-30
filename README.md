@@ -128,13 +128,20 @@ python live_translate.py --config config.large-v3.json --wav 檔案.wav  # 指�
 | `vad.max_utterance_seconds` | 單句最長（預設 12.0；一直不換氣時的最長等待） |
 | `vad.preroll_seconds` | 語音開始前保留的音訊（預設 0.3） |
 | `vad.partial_every_seconds` | 說話期間每隔幾秒解一次 partial（預設 0.8；越小越快看到字，但吃更多 GPU） |
+| `merge.enabled` | ASR 後短句合併開關（預設 `true`；將過短且間隔近的片段併入再翻譯） |
+| `merge.short_seconds` | 視為短句的語音秒數門檻（預設 1.5；達標以上長句零延遲直接送出） |
+| `merge.max_gap_seconds` | 允許併入前段的最大語音間隔（預設 0.8 秒） |
+| `merge.flush_min_seconds` | 合併累積達此秒數（或遇句末標點）立即送出（預設 2.0 秒） |
+| `merge.max_delay_seconds` | 短句緩衝最大延遲上限（預設 3.0 秒，超時強制送出） |
 | `translate.gguf_path` | 翻譯 GGUF 路徑（目前 `models\Qwen3-4B-Instruct-2507-Q4_K_M.gguf`） |
 | `translate.n_threads` | llama.cpp CPU 執行緒數（預設 `-1`＝全部核心） |
 | `translate.n_gpu_layers` | 載入到 GPU 的層數（`0`＝純 CPU；`config.all-gpu.json` 為 `99`＝全部層上 GPU，需 CUDA 版 llama wheel） |
 | `translate.temperature` | 預設 0.15 |
 | `translate.max_tokens` | 定稿翻譯長度上限（預設 200） |
 | `translate.partial_max_tokens` | partial 翻譯長度上限（預設 96；partial 會被定稿取代，不需太長） |
-| `translate.history_turns` | 附帶最近 N 條 `final` 給 LLM 參考（預設 2；越多越慢） |
+| `translate.context_enabled` | 翻譯是否附帶前文參考開關（預設 `true`，僅附帶 `final`） |
+| `translate.history_turns` | 附帶最近 N 條 `final` 給 LLM 參考（預設 3；越多越慢） |
+| `translate.glossary_path` | 共用固定譯法名詞表路徑（預設 `glossary.json`） |
 | `translate.skip_if_pending` | 積壓 partial 翻譯上限（預設 3） |
 | `separation.enabled` | 歌曲模式：定稿前做人聲分離（預設關閉，`config.song.json` 開啟） |
 | `separation.model_path` / `model_url` / `model_sha256` | 分離模型（UVR-MDX-NET-Inst_HQ_3）路徑、下載網址與驗證雜湊 |
@@ -205,6 +212,8 @@ C:\Users\ayore\.conda\envs\live-jp-zh\Scripts\pip.exe install ^
 | `config.large-v3.json` | large-v3 設定（選單第 1 項） |
 | `config.all-gpu.json` | KotobaWhisper + LLM 全掛 GPU（選單第 3 項） |
 | `config.song.json` | 歌曲模式：人聲分離 + 副歌不丟棄（選單第 4 項） |
+| `glossary.json` | 共用固定譯法名詞表（四份設定檔透過 `translate.glossary_path` 引用） |
+| `replay_log.py` | 離線回放 `transcript/*.log`，對比短句合併與翻譯效果 |
 | `vocal_sep.py` | MDX-Net（UVR）ONNX 人聲分離模組（numpy + onnxruntime，不依賴 torch） |
 | `models\separation\` | 分離模型（首次使用自動下載） |
 | `setup_env.bat` | 環境建置 |

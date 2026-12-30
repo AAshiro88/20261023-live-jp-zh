@@ -35,8 +35,9 @@ TARGET_SR = 16000
 
 SYSTEM_PROMPT = (
     "你是專業的即時字幕譯者，把日文翻譯成繁體中文（台灣用語）。規則：\n"
-    "- 只輸出譯文，全部用中文字，禁止插入英文、假名或任何說明。\n"
-    "- 不要加引號或任何符號的框。\n"
+    "- 只輸出當前句的繁體中文譯文，全部用中文字，禁止插入英文、假名或任何說明。\n"
+    "- 不要加引號、標籤或任何符號的框。\n"
+    "- 若提供【前文參考】，僅用來理解語境與代名詞，絕對不要重複翻譯或混入前文內容。\n"
     "- 口語、簡短、適合字幕。\n"
     "- 數字與人名要正確保留；作品名可用慣用中文譯名。\n"
     "- 內容不完整時依現有資訊直譯，不要補充或改寫。"
@@ -179,6 +180,9 @@ class StreamVAD:
         self.speech_samples = 0
         self.silence_ms = 0
         self.last_partial_tick = 0.0
+        # 音訊樣本時鐘：用來計算每段語音實際起訖時間（排除 ASR 解碼耗時）
+        self.total_samples = 0
+        self.speech_start_sec = 0.0
 
     def _prob(self, window: np.ndarray) -> float:
         inp = np.concatenate([self.context[-64:], window])[None, :]
@@ -199,12 +203,15 @@ class StreamVAD:
             self._process_window(w)
 
     def _process_window(self, w: np.ndarray):
+        win_start_sec = self.total_samples / TARGET_SR
+        self.total_samples += self.window
         p = self._prob(w)
         t = time.time()
         if not self.triggered:
             self.preroll.append(w)
             if p >= self.threshold:
                 self.triggered = True
+                self.speech_start_sec = win_start_sec
                 self.speech = list(self.preroll)
                 self.preroll.clear()
                 self.speech_samples = len(self.speech) * self.window
@@ -231,6 +238,12 @@ class StreamVAD:
         n_keep = self.speech_samples
         audio = np.concatenate(self.speech).copy()
         dur = len(audio) / TARGET_SR
+        tail_sil_sec = (self.silence_ms / 1000.0) if trim_tail else 0.0
+        speech_start_sec = self.speech_start_sec
+        speech_end_sec = max(
+            speech_start_sec,
+            self.total_samples / TARGET_SR - tail_sil_sec,
+        )
         self.triggered = False
         self.speech = []
         self.speech_samples = 0
@@ -240,7 +253,7 @@ class StreamVAD:
             dur = n_keep / TARGET_SR
         if dur < self.min_speech_ms / 1000.0:
             return  # 太短丟棄
-        self.on_utterance(audio, dur)
+        self.on_utterance(audio, dur, speech_start_sec, speech_end_sec)
 
 
 # --------------------------------------------------------------------------- #
@@ -335,7 +348,11 @@ class AsrWorker(threading.Thread):
             job = self.q.get()
             if job is None:
                 return
-            kind, seq, audio, dur = job
+            if len(job) == 6:
+                kind, seq, audio, dur, start_ts, end_ts = job
+            else:
+                kind, seq, audio, dur = job
+                start_ts, end_ts = 0.0, 0.0
             try:
                 if kind == "partial":
                     # 已有 final 在排隊時不做 provisional，直接讓位給定稿
@@ -380,9 +397,206 @@ class AsrWorker(threading.Thread):
                         f"解碼{dt:.1f}s (rtf {rtf:.2f}) JA {text}")
                     self.publish("final_ja", {"seq": seq, "ja": text,
                                               "dur": round(dur, 2),
-                                              "decode": round(dt, 2)})
+                                              "decode": round(dt, 2),
+                                              "start_ts": round(start_ts, 3),
+                                              "end_ts": round(end_ts, 3)})
             except Exception as e:
                 self.console.write(f"[ASR] 轉錄失敗: {e}")
+
+
+# --------------------------------------------------------------------------- #
+# 短句合併緩衝（ASR final_ja -> 合併後送翻譯與字幕）
+# --------------------------------------------------------------------------- #
+
+class SegmentMerger:
+    """在 ASR 定稿後合併過短片段，避免碎句誤譯同時控制最大延遲。"""
+
+    def __init__(self, cfg: dict, on_emit, on_preview=None, use_timer: bool = True):
+        self.enabled = bool(cfg.get("enabled", True))
+        self.short_sec = float(cfg.get("short_seconds", 1.5))
+        self.max_gap_sec = float(cfg.get("max_gap_seconds", 0.8))
+        self.flush_min_sec = float(cfg.get("flush_min_seconds", 2.0))
+        self.max_delay_sec = float(cfg.get("max_delay_seconds", 3.0))
+        self.end_chars = str(cfg.get("sentence_end_chars", "。！？!?"))
+        self.on_emit = on_emit
+        self.on_preview = on_preview
+        self.use_timer = use_timer
+        self._lock = threading.Lock()
+        self._pending: dict | None = None
+        self._timer: threading.Timer | None = None
+        self._closed = False
+
+    def _ends_sentence(self, text: str) -> bool:
+        stripped = text.strip().rstrip("」』\"'）)")
+        return bool(stripped) and stripped[-1] in self.end_chars
+
+    @staticmethod
+    def _join_ja(parts: list[str]) -> str:
+        out = ""
+        for p in parts:
+            p = p.strip()
+            if not p:
+                continue
+            if out and out[-1].isascii() and out[-1].isalnum() \
+                    and p[0].isascii() and p[0].isalnum():
+                out += " " + p
+            else:
+                out += p
+        return out
+
+    def _cancel_timer_locked(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _pop_pending_locked(self) -> dict | None:
+        self._cancel_timer_locked()
+        p = self._pending
+        self._pending = None
+        if p is None:
+            return None
+        return {
+            "seq": p["seq"],
+            "ja": self._join_ja(p["parts"]),
+            "dur": round(p["dur"], 2),
+            "decode": round(p["decode"], 2),
+            "start_ts": round(p["start_ts"], 3),
+            "end_ts": round(p["end_ts"], 3),
+            "merged_count": p["merged_count"],
+            "source_seqs": list(p["source_seqs"]),
+        }
+
+    def _on_timeout(self):
+        item = None
+        with self._lock:
+            if self._closed or self._pending is None:
+                return
+            item = self._pop_pending_locked()
+        if item is not None:
+            self.on_emit(item)
+
+    def _schedule_timer_locked(self, now_wall: float):
+        self._cancel_timer_locked()
+        if not self.use_timer or self._closed or self._pending is None:
+            return
+        elapsed = max(0.0, now_wall - self._pending["created_wall"])
+        remaining = max(0.0, self.max_delay_sec - elapsed)
+        # 單獨短語不需等滿 max_delay_sec，保留 max_gap_sec + 1.2s 供下段 VAD+ASR 完成
+        idle_wait = min(self.max_delay_sec, self.max_gap_sec + 1.2)
+        delay = max(0.05, min(idle_wait, remaining))
+        t = threading.Timer(delay, self._on_timeout)
+        t.daemon = True
+        self._timer = t
+        t.start()
+
+    def push(self, data: dict, now_wall: float | None = None):
+        ja = (data.get("ja") or "").strip()
+        if not ja:
+            return
+        seq = int(data["seq"])
+        dur = float(data.get("dur", 0.0))
+        decode = float(data.get("decode", 0.0))
+        start_ts = float(data.get("start_ts", 0.0))
+        end_ts = float(data.get("end_ts", start_ts + dur))
+
+        if not self.enabled:
+            self.on_emit({
+                **data,
+                "ja": ja,
+                "merged_count": 1,
+                "source_seqs": [seq],
+            })
+            return
+
+        now = time.monotonic() if now_wall is None else float(now_wall)
+        to_emit: list[dict] = []
+        preview: tuple[int, str] | None = None
+
+        with self._lock:
+            if self._closed:
+                return
+            merged_into_pending = False
+            if self._pending is not None:
+                gap = max(0.0, start_ts - self._pending["end_ts"])
+                elapsed = now - self._pending["created_wall"]
+                if gap <= self.max_gap_sec and elapsed < self.max_delay_sec:
+                    self._pending["parts"].append(ja)
+                    self._pending["source_seqs"].append(seq)
+                    self._pending["seq"] = seq
+                    self._pending["dur"] += dur
+                    self._pending["decode"] += decode
+                    self._pending["end_ts"] = max(self._pending["end_ts"], end_ts)
+                    self._pending["merged_count"] += 1
+                    self._pending["updated_wall"] = now
+                    merged_into_pending = True
+                    if self._pending["dur"] >= self.flush_min_sec \
+                            or self._ends_sentence(ja) \
+                            or (now - self._pending["created_wall"]) >= self.max_delay_sec:
+                        item = self._pop_pending_locked()
+                        if item is not None:
+                            to_emit.append(item)
+                    else:
+                        self._schedule_timer_locked(now)
+                        preview = (
+                            self._pending["seq"],
+                            self._join_ja(self._pending["parts"]),
+                        )
+                else:
+                    # 間隔過大或已達延遲上限，先送出舊緩衝
+                    item = self._pop_pending_locked()
+                    if item is not None:
+                        to_emit.append(item)
+
+            if not merged_into_pending:
+                if dur >= self.short_sec or self._ends_sentence(ja):
+                    to_emit.append({
+                        "seq": seq,
+                        "ja": ja,
+                        "dur": round(dur, 2),
+                        "decode": round(decode, 2),
+                        "start_ts": round(start_ts, 3),
+                        "end_ts": round(end_ts, 3),
+                        "merged_count": 1,
+                        "source_seqs": [seq],
+                    })
+                else:
+                    self._pending = {
+                        "seq": seq,
+                        "parts": [ja],
+                        "source_seqs": [seq],
+                        "dur": dur,
+                        "decode": decode,
+                        "start_ts": start_ts,
+                        "end_ts": end_ts,
+                        "merged_count": 1,
+                        "created_wall": now,
+                        "updated_wall": now,
+                    }
+                    self._schedule_timer_locked(now)
+                    preview = (seq, ja)
+
+        # 鎖外執行回呼，避免死鎖或阻塞後續推送
+        for item in to_emit:
+            self.on_emit(item)
+        if preview is not None and self.on_preview is not None:
+            self.on_preview(preview[0], preview[1])
+
+    def flush(self):
+        with self._lock:
+            item = self._pop_pending_locked()
+        if item is not None:
+            self.on_emit(item)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            item = self._pop_pending_locked()
+        if item is not None:
+            self.on_emit(item)
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return self._pending is not None
 
 
 # --------------------------------------------------------------------------- #
@@ -400,8 +614,51 @@ class Translator(threading.Thread):
         self.publish = publish
         self.gate = gate
         self.llm = None
-        self.hist: deque = deque(maxlen=int(cfg.get("history_turns", 3)))
+        self.context_enabled = bool(cfg.get("context_enabled", True))
+        history_turns = max(0, int(cfg.get("history_turns", 3)))
+        self.hist: deque = deque(maxlen=history_turns)
         self.converter = None
+        self.glossary = self._load_glossary(cfg)
+        self.system_prompt = self._build_system_prompt()
+
+    def _load_glossary(self, cfg: dict) -> dict[str, str]:
+        terms: dict[str, str] = {}
+        raw_path = (cfg.get("glossary_path") or "").strip()
+        if raw_path:
+            p = Path(raw_path)
+            if not p.is_absolute():
+                p = BASE_DIR / p
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    src = data.get("terms") if isinstance(data.get("terms"), dict) else data
+                    if isinstance(src, dict):
+                        for k, v in src.items():
+                            if isinstance(k, str) and isinstance(v, str) \
+                                    and not k.startswith("_") \
+                                    and k.strip() and v.strip():
+                                terms[k.strip()] = v.strip()
+                except Exception as e:
+                    self.console.write(f"[LLM] 名詞表載入失敗，已略過: {e}")
+        # 允許設定檔內的 glossary 覆寫或補充
+        inline = cfg.get("glossary")
+        if isinstance(inline, dict):
+            for k, v in inline.items():
+                if isinstance(k, str) and isinstance(v, str) \
+                        and not k.startswith("_") \
+                        and k.strip() and v.strip():
+                    terms[k.strip()] = v.strip()
+        if terms:
+            self.console.write(f"[LLM] 已載入名詞表 {len(terms)} 條")
+        return terms
+
+    def _build_system_prompt(self) -> str:
+        if not self.glossary:
+            return SYSTEM_PROMPT
+        lines = [SYSTEM_PROMPT, "", "固定譯法（遇到以下詞彙時務必採用指定譯法）："]
+        for ja, zh in self.glossary.items():
+            lines.append(f"- {ja} -> {zh}")
+        return "\n".join(lines)
 
     def stop(self):
         self.q.put(None)
@@ -451,19 +708,29 @@ class Translator(threading.Thread):
         text = text.strip("` \t\r\n")
         text = text.strip("「」『』\"'")
         # 常見的說明性前綴丟掉
-        for pre in ("譯文：", "译文：", "訳:", "翻譯:", "翻译:"):
+        for pre in ("譯文：", "译文：", "訳:", "翻譯:", "翻译:",
+                    "當前句：", "当前句：", "中：", "中文："):
             if text.startswith(pre):
                 text = text[len(pre):].strip()
         return self.converter.convert(text).strip()
 
+    def _build_user_prompt(self, text: str, use_history: bool) -> str:
+        if not (use_history and self.context_enabled and len(self.hist) > 0):
+            return text
+        lines = ["【前文參考（僅供理解語境，不要翻譯）】"]
+        for prev_ja, prev_zh in self.hist:
+            lines.append(f"日：{prev_ja} / 中：{prev_zh}")
+        lines.append("")
+        lines.append("【當前句（只翻譯這一句）】")
+        lines.append(text)
+        return "\n".join(lines)
+
     def _translate(self, text: str, max_tokens: int | None = None,
                    use_history: bool = True) -> str:
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        if use_history:
-            for ja, zh in self.hist:
-                messages.append({"role": "user", "content": ja})
-                messages.append({"role": "assistant", "content": zh})
-        messages.append({"role": "user", "content": text})
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": self._build_user_prompt(text, use_history)},
+        ]
         n_max = int(max_tokens if max_tokens is not None
                     else self.cfg.get("max_tokens", 200))
         resp = self.llm.create_chat_completion(
@@ -520,7 +787,7 @@ class Translator(threading.Thread):
                         text, max_tokens=int(self.cfg.get("partial_max_tokens", 96)),
                         use_history=False)
                 dt = time.time() - t0
-                if kind == "final_ja":
+                if kind == "final_ja" and zh:
                     self.hist.append((text, zh))
                 out_stage = "final_zh" if kind == "final_ja" else "partial"
                 self.publish(out_stage, {"seq": seq, "ja": text, "zh": zh,
@@ -791,22 +1058,54 @@ async def run(args) -> int:
     enable_translate = bool(cfg["translate"].get("enabled", True))
     skip_threshold = int(cfg["translate"].get("skip_if_pending", 3))
 
-    def on_utterance(audio: np.ndarray, dur: float):
+    def on_utterance(audio: np.ndarray, dur: float,
+                     start_ts: float = 0.0, end_ts: float = 0.0):
         counters["seq"] += 1
         asr_gate.add()
-        asr_q.put(("final", counters["seq"], audio, dur))
+        asr_q.put(("final", counters["seq"], audio, dur, start_ts, end_ts))
 
     def on_partial_tick(audio: np.ndarray):
         if asr_gate.any():
             return  # 已切句、final 待解，不必再做 provisional
-        asr_q.put(("partial", counters["seq"] + 1, audio, 0.0))
+        asr_q.put(("partial", counters["seq"] + 1, audio, 0.0, 0.0, 0.0))
 
-    def asr_publish(stage: str, data: dict):
-        # ASR 事件 -> 翻譯佇列轉發（final_ja / partial）
-        if stage == "final_ja" and enable_translate:
+    def emit_final_ja(data: dict):
+        if int(data.get("merged_count", 1)) > 1:
+            console.write(
+                f"[{now_ts()}] MRG #{data['seq']} "
+                f"(併{data['merged_count']}段 語音{data['dur']:.1f}s) "
+                f"JA {data['ja']}"
+            )
+        if enable_translate:
             llm_gate.add()
             trans_q.put(("final_ja", data["seq"], data["ja"]))
-        elif stage == "partial" and enable_translate:
+        broadcaster.publish("final_ja", {
+            "seq": data["seq"],
+            "ja": data["ja"],
+            "dur": round(float(data.get("dur", 0.0)), 2),
+            "decode": round(float(data.get("decode", 0.0)), 2),
+        })
+
+    def on_merge_preview(seq: int, text: str):
+        # 暫存等待合併期間維持日文預覽，避免畫面空白
+        broadcaster.publish("partial", {"seq": seq, "ja": text, "t": 0.0})
+
+    merge_cfg = cfg.get("merge") or {}
+    merger = SegmentMerger(merge_cfg, emit_final_ja, on_merge_preview)
+    if merger.enabled:
+        console.write(
+            f"[MRG] 短句合併啟用（<{merger.short_sec}s, 間隔<={merger.max_gap_sec}s, "
+            f">={merger.flush_min_sec}s送出, 上限{merger.max_delay_sec}s）"
+        )
+    else:
+        console.write("[MRG] 短句合併已停用")
+
+    def asr_publish(stage: str, data: dict):
+        # ASR 事件 -> 合併緩衝 / 翻譯佇列轉發（final_ja / partial）
+        if stage == "final_ja":
+            merger.push(data)
+            return
+        if stage == "partial" and enable_translate:
             if not llm_gate.any() and trans_q.qsize() < skip_threshold:
                 trans_q.put(("partial", data["seq"], data["ja"]))
         if stage == "partial":
@@ -908,12 +1207,15 @@ async def run(args) -> int:
             console.write(f"[S] WAV 模擬輸入: {src_path.name}（{args.wav_sr} Hz -> 16k）"
                           + ("" if args.no_realtime else "（實時節奏）"))
             threading.Thread(target=wav_wrapper, daemon=True, name="wav-src").start()
-            # 等音檔放完，並讓 ASR / 翻譯把殘留工作清空
+            # 等音檔放完，並讓 ASR / 合併緩衝 / 翻譯把殘留工作清空
             while not wav_done["flag"]:
                 await asyncio.sleep(0.5)
             settled = 0
             while settled < 2:
-                if asr_q.qsize() == 0 and trans_q.qsize() == 0:
+                if asr_q.qsize() == 0:
+                    merger.flush()
+                if asr_q.qsize() == 0 and not merger.has_pending() \
+                        and trans_q.qsize() == 0:
                     settled += 1
                 else:
                     settled = 0
@@ -927,6 +1229,7 @@ async def run(args) -> int:
                 pass
     finally:
         asr_worker.stop()
+        merger.close()
         if enable_translate:
             translator.stop()
         await runner.cleanup()
