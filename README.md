@@ -213,7 +213,7 @@ C:\Users\ayore\.conda\envs\live-jp-zh\Scripts\pip.exe install ^
 | `config.all-gpu.json` | KotobaWhisper + LLM 全掛 GPU（選單第 3 項） |
 | `config.song.json` | 歌曲模式：人聲分離 + 副歌不丟棄（選單第 4 項） |
 | `glossary.json` | 共用固定譯法名詞表（四份設定檔透過 `translate.glossary_path` 引用） |
-| `replay_log.py` | 離線回放 `transcript/*.log`，對比短句合併與翻譯效果 |
+| `replay_log.py` | 離線回放 `transcript/*.log`（支援單檔／多檔批次），對比短句合併與翻譯效果 |
 | `vocal_sep.py` | MDX-Net（UVR）ONNX 人聲分離模組（numpy + onnxruntime，不依賴 torch） |
 | `models\separation\` | 分離模型（首次使用自動下載） |
 | `setup_env.bat` | 環境建置 |
