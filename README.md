@@ -46,40 +46,51 @@ live_translate.py (aiohttp)
 
 ## 使用
 
-1. 雙擊 `run_live.bat`。實際流程：`run_live.bat` 定位 conda 環境後叫用 `run_live.py`，先顯示 ASR 模型選單：
+1. 雙擊 `run_live.bat`（唯一日常啟動入口）。實際流程：`run_live.bat` 使用專案內 `.venv`（Python 3.11.18）呼叫 `run_live.py`，依序顯示選單：
 
-   ```
-   ================================
-     即時日->中字幕  ASR 模型選擇
-   ================================
-   [1] faster-whisper large-v3（通用模型，約 3GB）
-   [2] KotobaWhisper v2.0-faster（日語優化，約 1.5GB）
-   [3] KotobaWhisper + LLM 全掛 GPU（需 CUDA 版 llama wheel）
-   [4] 歌曲模式：KotobaWhisper + 人聲分離去 BGM
-   ================================
-   請輸入選項 (1-4，預設 3):
-   ```
+   - **步驟一：ASR 模型選擇**（1–4，預設 `3`）
 
-   - 輸入 `1`：使用 `config.large-v3.json`（large-v3，LLM 跑 CPU）
-   - 輸入 `2`：使用 `config.json`（KotobaWhisper，LLM 跑 CPU）
-   - 輸入 `3` 或直接按 Enter：使用 `config.all-gpu.json`（KotobaWhisper + LLM 全部上 GPU，需先換 CUDA 版 llama wheel，見〈全掛 GPU〉）
-   - 輸入 `4`：使用 `config.song.json`（歌曲模式，見〈歌曲模式（唱歌/背景音樂）〉）
-   - 之後等同 `python live_translate.py --config <所選設定>`，額外參數會一併傳遞
-     （例如在命令列執行 `run_live.bat --wav 檔案.wav`）
-   - 啟動失敗時視窗會保留，可看到錯誤訊息
-   - 伺服器啟動在 `http://127.0.0.1:8850/`，ASR 與 LLM 載入約 3–10 秒。
-2. 開字幕網頁 `http://127.0.0.1:8850/`。
-   - 只想看字幕：雙擊 `open_caption.bat`，開一個獨立迷你視窗
-     （預設：螢幕 5/12 寬 x 1/3 高；即 `http://127.0.0.1:8850/?mini=1`），
-     可自行關掉大網頁；`open_caption.bat 600 400` 可自訂視窗大小。
-   - **置頂版（Python / tkinter，無額外執行視窗）**：雙擊 `open_caption_py.vbs`，改用 `caption_window.py`。
-     - **永遠在最上層**：`root.attributes("-topmost", True)`；`t` 切換、`Esc`/`q` 關閉。
-     - **不多開視窗**：`.vbs` `WScript.Shell.Run(..., 0, False)` 隱藏 + conda env `pythonw.exe`（無 console；退回 `python.exe` 可能仍顯示 console）。
-     - **不需任何新套件**：`tkinter`（標準庫）+ 既有 `aiohttp`；**不改 `requirements.txt`**。
-     - **僅取代字幕顯示**：語音來源仍是目標分頁的 **Chrome + Live JP-ZH 擴充 `tabCapture`**；需先 `run_live.bat`，連 `ws://127.0.0.1:8850/events`；`final_zh`/`partial` 仍由 `live_translate.py` 決定。
-     - **版面對齊 `?mini=1`**：黑底、無邊框、**日語小字（`.ja` 灰小）+ 中文大字（`.zh` 白粗）**；定稿與 partial 在同一個 `Text` 依序排列（固定留白，partial 排在最後，不會蓋住最新定稿）；partial 淡化 + `（辨識中…）` + 無 partial 時不顯示；保留最近 `--max-lines`（預設 6；原 `MAX`）。
-     - **尺寸**：主螢幕 **5/12 寬 × 1/4 高**（`sh//4`；原 `open_caption.bat` `SH/3`，此版縮小）、`+30+30`、偵測失敗退回 `1920x1080`；`--width/--height/--max-lines/--font-size/--font/--url` 可覆寫，`--width/--height` 對應 `open_caption.bat width height`。
-     - 需確認 conda `live-jp-zh`（Python 3.11）內 `tkinter`、`pythonw.exe`；launcher 用 `C:\Users\ayore\.conda\envs\live-jp-zh\pythonw.exe`（比照 `run_live.bat`）。**未實際端到端驗證**。
+     ```
+     ==========================================
+       即時日->中字幕  ASR 模型選擇
+     ==========================================
+     [1] faster-whisper large-v3（通用模型，約 3GB）
+     [2] KotobaWhisper v2.0-faster（日語優化，約 1.5GB）
+     [3] KotobaWhisper + LLM 全掛 GPU（需 CUDA 版 llama wheel）
+     [4] 歌曲模式：KotobaWhisper + 人聲分離去 BGM
+     ==========================================
+     ```
+
+     - 輸入 `1`：使用 `config.large-v3.json`（large-v3，LLM 跑 CPU）
+     - 輸入 `2`：使用 `config.json`（KotobaWhisper，LLM 跑 CPU）
+     - 輸入 `3` 或直接按 Enter：使用 `config.all-gpu.json`（KotobaWhisper + LLM 全部上 GPU，需先換 CUDA 版 llama wheel，見〈全掛 GPU〉）
+     - 輸入 `4`：使用 `config.song.json`（歌曲模式，見〈歌曲模式（唱歌/背景音樂）〉）
+
+   - **步驟二：字幕視窗選擇**（1–3，預設 `1`；連按兩次 Enter 即可一鍵啟動預設組合）
+
+     ```
+     ==========================================
+       字幕視窗選擇
+     ==========================================
+     [1] Python 置頂字幕視窗（永遠在最上層，推薦）
+     [2] Chrome 迷你視窗（?mini=1 獨立視窗）
+     [3] 不開字幕視窗（僅啟動伺服器，適合 OBS 或自行開網頁）
+     ==========================================
+     ```
+
+   - 伺服器啟動在 `http://127.0.0.1:8850/`，ASR 與 LLM 載入約 3–10 秒；`/health` 就緒後會自動開啟所選字幕視窗。
+   - 結束伺服器（`Ctrl+C`、正常結束或關閉主控台視窗）時，會一併關閉同時啟動的字幕視窗。
+   - 命令列選用參數：
+     - `--caption py|chrome|none`：直接指定字幕視窗模式，跳過視窗選單
+     - `--caption-only`：僅開啟字幕視窗，不啟動伺服器（適合誤關字幕視窗時重開）
+     - `--caption-width <px>` / `--caption-height <px>`：覆寫字幕視窗寬／高
+     - 既有參數會一併透傳給 `live_translate.py`（例如 `run_live.bat --wav 檔案.wav`）
+   - 啟動失敗時視窗會保留，可看到錯誤訊息。
+
+2. 字幕顯示說明：
+   - **Python 置頂字幕視窗**（`caption_window.py`，預設）：使用 `.venv\Scripts\pythonw.exe` 啟動（無額外 console），永遠在最上層（`t` 切換、`Esc`/`q` 關閉）；黑底、日語小字 + 中文大字 + partial，保留最近 6 句，預設尺寸為主螢幕 **5/12 寬 × 1/4 高**（`+30+30`）。
+   - **Chrome 迷你視窗**（`http://127.0.0.1:8850/?mini=1`）：獨立 `--app` 視窗，預設尺寸為主螢幕 **5/12 寬 × 1/3 高**（`+30+30`）。
+   - 也可手動在瀏覽器開啟 `http://127.0.0.1:8850/`；語音來源仍是目標分頁的 **Chrome + Live JP-ZH 擴充 `tabCapture`**。
 3. 到要翻譯的日文分頁（例如 YouTube 直播），點 Chrome 工具列擴充圖示
    **「Live JP-ZH Captions」**開始擷取該分頁。狀態一眼可辨：
    **灰圈**＝待命中、**綠圈＋紅色 `REC` 徽章**＝擷取中（游標停上去顯示
@@ -206,8 +217,8 @@ C:\Users\ayore\.conda\envs\live-jp-zh\Scripts\pip.exe install ^
 | 路徑 | 說明 |
 |---|---|
 | `live_translate.py` | 主程式（HTTP/WS 伺服器、重取樣、VAD、ASR、翻譯、輸出） |
-| `run_live.bat` | 啟動捷徑（純英文）；定位 conda 環境後叫用 `run_live.py` |
-| `run_live.py` | ASR 模型選單；依選擇帶 `--config` 啟動 `live_translate.py`（額外參數會傳遞） |
+| `run_live.bat` | 唯一日常啟動捷徑（純英文）；使用專案 `.venv` 呼叫 `run_live.py` |
+| `run_live.py` | 整合啟動器：ASR 模型選單 + 字幕視窗選單、就緒等待與連動關閉，支援 `--caption` / `--caption-only` 與參數透傳 |
 | `config.json` | KotobaWhisper 設定（選單第 2 項，LLM 跑 CPU） |
 | `config.large-v3.json` | large-v3 設定（選單第 1 項） |
 | `config.all-gpu.json` | KotobaWhisper + LLM 全掛 GPU（選單第 3 項） |
@@ -217,9 +228,7 @@ C:\Users\ayore\.conda\envs\live-jp-zh\Scripts\pip.exe install ^
 | `vocal_sep.py` | MDX-Net（UVR）ONNX 人聲分離模組（numpy + onnxruntime，不依賴 torch） |
 | `models\separation\` | 分離模型（首次使用自動下載） |
 | `setup_env.bat` | 環境建置 |
-| `open_caption.bat` | 開獨立迷你字幕視窗（Chrome app `?mini=1`；5/12×1/3；可 `open_caption.bat width height`） |
 | `caption_window.py` | Python tkinter 獨立**置頂**字幕視窗（日語小字+中文大字 + partial；接 WS `/events`；對齊 `?mini=1`；5/12×1/4；`-topmost`；無新套件） |
-| `open_caption_py.vbs` | `.vbs` launcher：隱藏視窗 + `pythonw.exe` 跑 `caption_window.py`，無額外 console（純英文） |
 | `requirements.txt` / `requirements.lock.txt` | 依賴（寬鬆 / 鎖定版號） |
 | `extension\` | Chrome MV3 擴充功能 |
 | `models\` | faster-whisper 快取（junction）、`faster-whisper\kotoba-whisper`、GGUF 模型 |
