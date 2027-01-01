@@ -4,7 +4,7 @@ setlocal
 cd /d "%~dp0"
 REM Python writes UTF-8; switch console codepage so CJK output is readable
 chcp 65001 >nul
-set "PYTHON=C:\Users\ayore\.conda\envs\live-jp-zh\python.exe"
+set "PYTHON=%~dp0.venv\Scripts\python.exe"
 if not exist "%PYTHON%" (
   echo [ERROR] Env not found. Run setup_env.bat first.
   pause
