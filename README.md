@@ -121,6 +121,16 @@ python live_translate.py --config config.large-v3.json --wav 檔案.wav  # 指�
 | 部分字幕出現延遲 | 約 0.7–1.5s（邊說邊出） |
 | 記憶體（VRAM） | whisper large-v3 約 3.5GB |
 
+### 收集未命中候選詞（離線）
+
+可離線掃描 `transcript/*.log` 彙總疑似專有名詞或常見誤辨候選（工具為唯讀，不會修改 log 與 `glossary.json`）：
+
+```
+python collect_terms.py                                              # 掃描全部 transcript/*.log（預設輸出 Markdown）
+python collect_terms.py --log transcript\20270102_010307.log --min-count 1
+python collect_terms.py --min-katakana-len 4 --stopwords my_sw.txt --format json
+```
+
 ## 設定（config.json / config.large-v3.json / config.all-gpu.json / config.song.json）
 
 四份設定檔的差異只在 ASR 模型三項（`asr.model`、`asr.whisper_model_path`、`asr.temperature`）、`translate.n_gpu_layers`、歌曲模式的 `separation` 區塊與少數 ASR/VAD 值；其他鍵相同。
@@ -227,6 +237,7 @@ C:\Users\ayore\.conda\envs\live-jp-zh\Scripts\pip.exe install ^
 | `config.all-gpu.json` | KotobaWhisper + LLM 全掛 GPU（選單第 3 項） |
 | `config.song.json` | 歌曲模式：人聲分離 + 副歌不丟棄（選單第 4 項） |
 | `glossary.json` | 共用術語表（四份設定檔透過 `translate.glossary_path` 引用；支援新陣列格式 `term`/`translation`/`misheard` 與舊鍵值對格式） |
+| `collect_terms.py` | 離線掃描 `transcript/*.log` 收集未命中專有名詞／片假名候選（唯讀，輸出 §1 詞表格式供人工挑選） |
 | `replay_log.py` | 離線回放 `transcript/*.log`（支援單檔／多檔批次與 `--glossary` 覆寫詞表），對比短句合併、誤辨修正與翻譯效果 |
 | `vocal_sep.py` | MDX-Net（UVR）ONNX 人聲分離模組（numpy + onnxruntime，不依賴 torch） |
 | `models\separation\` | 分離模型（首次使用自動下載） |
