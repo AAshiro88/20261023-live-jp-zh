@@ -100,13 +100,16 @@ live_translate.py (aiohttp)
 
 OBS：加「瀏覽器」來源，網址 `http://127.0.0.1:8850/?obs=1`，勾「重新整理時暫停 CSS」不必要，直接用即可（背景透明）。
 
-## CLI 測試（不需要瀏覽器）
+## CLI 測試與本機影音轉 SRT（不需要瀏覽器）
+
+支援 `mp4`／`mp3`／`m4a`／`wav` 等常見影音格式（使用內建 PyAV 直接抽音軌轉 16k mono，不需額外安裝外部 `ffmpeg`；預設全速離線處理並顯示進度）。定位為「日文影音→雙語 SRT」，不做多語言自動偵測：
 
 ```
-python live_translate.py --wav 檔案.wav            # 實時節奏模擬串流
-python live_translate.py --wav 檔案.wav --no-realtime  # 全速餵（量測箱）
+python live_translate.py --wav 影片.mp4 --srt                         # 全速離線轉雙語 SRT（同 log 目錄）
+python live_translate.py --media 影片.mp4 --srt-out 輸出.srt         # 指定輸出 .srt 路徑
+python live_translate.py --config config.song.json --media 歌曲.mp3 --srt  # 歌曲檔：啟用人聲分離
+python live_translate.py --wav 檔案.wav --realtime                   # 改以 1x 實時節奏模擬串流
 python live_translate.py --config config.large-v3.json --wav 檔案.wav  # 指定 ASR 設定
-python live_translate.py --wav 檔案.wav --no-realtime --srt --srt-mode bilingual  # 同步輸出 .srt
 ```
 
 不帶 `--config` 時預設讀 `config.json`（KotobaWhisper）。

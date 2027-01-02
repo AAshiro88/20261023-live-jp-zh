@@ -412,6 +412,8 @@ class AsrWorker(threading.Thread):
         self.extra_hotwords = list(extra_hotwords) if extra_hotwords else []
         self.model = None
         self.last_final = ""
+        self.busy = False
+        self.load_failed = False
 
     def stop(self):
         self.q.put(None)
@@ -423,6 +425,9 @@ class AsrWorker(threading.Thread):
         models_dir = w.get("models_dir", "models")
         root = str(BASE_DIR / models_dir / "faster-whisper")
         if path:
+            p = Path(path)
+            if not p.is_absolute() and (BASE_DIR / p).exists():
+                path = str((BASE_DIR / p).resolve())
             self.console.write(f"[ASR] 載入模型路徑: {path}")
             self.model = WhisperModel(path, device=w.get("device", "cuda"),
                                       compute_type=w.get("compute_type", "auto"))
@@ -462,6 +467,7 @@ class AsrWorker(threading.Thread):
         try:
             self._load()
         except Exception as e:
+            self.load_failed = True
             self.publish("fatal", {"stage": "asr_load", "error": str(e)})
             self.console.write(f"[ASR] 模型載入失敗: {e}")
             return
@@ -475,6 +481,7 @@ class AsrWorker(threading.Thread):
             else:
                 kind, seq, audio, dur = job
                 start_ts, end_ts = 0.0, 0.0
+            self.busy = True
             try:
                 if kind == "partial":
                     # 已有 final 在排隊時不做 provisional，直接讓位給定稿
@@ -511,7 +518,7 @@ class AsrWorker(threading.Thread):
                     if self.cfg.get("drop_repeated_segments", True) \
                             and text and text == self.last_final:
                         self.console.write(f"[ASR] 丟棄重複輸出: {text[:24]}")
-                        self.publish("drop", {"seq": seq})
+                        self.publish("drop", {"seq": seq, "end_ts": round(end_ts, 3)})
                         continue
                     self.last_final = text
                     self.console.write(
@@ -524,6 +531,8 @@ class AsrWorker(threading.Thread):
                                               "end_ts": round(end_ts, 3)})
             except Exception as e:
                 self.console.write(f"[ASR] 轉錄失敗: {e}")
+            finally:
+                self.busy = False
 
 
 # --------------------------------------------------------------------------- #
@@ -929,6 +938,8 @@ class Translator(threading.Thread):
         self.publish = publish
         self.gate = gate
         self.llm = None
+        self.busy = False
+        self.load_failed = False
         self.context_enabled = bool(cfg.get("context_enabled", True))
         history_turns = max(0, int(cfg.get("history_turns", 3)))
         self.hist: deque = deque(maxlen=history_turns)
@@ -1064,9 +1075,11 @@ class Translator(threading.Thread):
                 continue
             if kind == "final_ja":
                 self.gate.done()
+            self.busy = True
             try:
                 if not loaded:
                     if not self._load():
+                        self.load_failed = True
                         return
                     loaded = True
                     if kind == "warmup":
@@ -1090,6 +1103,8 @@ class Translator(threading.Thread):
                 self.publish(out_stage, payload)
             except Exception as e:
                 self.console.write(f"[LLM] 翻譯失敗: {e}")
+            finally:
+                self.busy = False
 
 
 # --------------------------------------------------------------------------- #
@@ -1132,24 +1147,113 @@ class Broadcaster:
 
 
 # --------------------------------------------------------------------------- #
-# 音訊檔模擬輸入
+# 本機影音檔輸入（PyAV 抽音軌與探測）
 # --------------------------------------------------------------------------- #
 
-def wav_source(path: Path, sr_in: int, sink, realtime: bool):
-    """解碼音訊檔 -> s16 mono @sr_in -> 逐塊交給 sink。"""
+class MediaInputError(Exception):
+    """不支援的影音格式、無音軌或無法解碼。"""
+
+
+def probe_media_audio(path: Path) -> dict:
+    """檢查影音檔是否含有可解碼音軌，並取得基本資訊與總時長（秒）。"""
+    import av
+
+    if not path.exists() or not path.is_file():
+        raise MediaInputError(f"找不到影音檔: {path}")
+
+    container = None
+    try:
+        container = av.open(str(path))
+    except Exception as e:
+        raise MediaInputError(f"不支援的影音格式或檔案損毀: {path.name} ({e})") from e
+
+    try:
+        if not container.streams.audio:
+            raise MediaInputError(f"檔案不含音軌: {path.name}")
+
+        stream = container.streams.audio[0]
+        duration_sec: float | None = None
+        if stream.duration is not None and stream.time_base is not None:
+            dur = float(stream.duration * stream.time_base)
+            if dur > 0:
+                duration_sec = dur
+        elif container.duration is not None:
+            dur = float(container.duration / av.time_base)
+            if dur > 0:
+                duration_sec = dur
+
+        has_frame = False
+        try:
+            for packet in container.demux(stream):
+                for _frame in packet.decode():
+                    has_frame = True
+                    break
+                if has_frame:
+                    break
+        except Exception as e:
+            raise MediaInputError(f"音軌解碼失敗: {path.name} ({e})") from e
+
+        if not has_frame:
+            raise MediaInputError(f"音軌無法解碼或內容為空: {path.name}")
+
+        return {
+            "duration_sec": duration_sec,
+            "sample_rate": int(stream.codec_context.rate or 0),
+            "channels": int(stream.codec_context.channels or 0),
+            "codec": str(stream.codec_context.name),
+            "format": str(container.format.name),
+        }
+    finally:
+        container.close()
+
+
+def decode_media_audio(
+    path: Path,
+    target_sr: int,
+    sink,
+    realtime: bool,
+    on_progress=None,
+) -> float:
+    """使用 PyAV 抽取第一條音軌並轉為 target_sr mono int16，回傳總秒數。"""
     import av
 
     container = av.open(str(path))
-    stream = container.streams.audio[0]
-    to_sr = av.AudioResampler(format="s16", layout="mono", rate=sr_in)
-    for packet in container.demux(stream):
-        for frame in packet.decode():
-            for rf in to_sr.resample(frame):
-                chunk = rf.to_ndarray().reshape(-1)
-                sink(chunk.astype(np.int16))
+    total_samples = 0
+    try:
+        if not container.streams.audio:
+            raise MediaInputError(f"檔案不含音軌: {path.name}")
+        stream = container.streams.audio[0]
+        to_sr = av.AudioResampler(format="s16", layout="mono", rate=target_sr)
+
+        def _emit(resampled_frames):
+            nonlocal total_samples
+            for rf in resampled_frames:
+                chunk = rf.to_ndarray().reshape(-1).astype(np.int16)
+                if len(chunk) == 0:
+                    continue
+                sink(chunk)
+                total_samples += len(chunk)
+                if on_progress is not None:
+                    on_progress(total_samples / target_sr)
                 if realtime:
-                    time.sleep(len(chunk) / sr_in)
-    container.close()
+                    time.sleep(len(chunk) / target_sr)
+
+        for packet in container.demux(stream):
+            for frame in packet.decode():
+                _emit(to_sr.resample(frame))
+        # 沖出 resampler 殘餘緩衝樣本
+        _emit(to_sr.resample(None))
+    finally:
+        container.close()
+
+    if total_samples <= 0:
+        raise MediaInputError(f"音軌內容為空: {path.name}")
+    return total_samples / target_sr
+
+
+def wav_source(path: Path, sr_in: int, sink, realtime: bool):
+    """相容包裝：解碼音訊檔 -> s16 mono @sr_in -> 逐塊交給 sink。"""
+    decode_media_audio(path, sr_in, sink, realtime)
 
 
 # --------------------------------------------------------------------------- #
@@ -1302,6 +1406,19 @@ async def run(args) -> int:
     if host not in ("127.0.0.1", "localhost"):
         print("server.host 僅允許 127.0.0.1 / localhost（本機工具不對外開放）")
         return 1
+
+    # 離線影音輸入：先驗證檔案與音軌，失敗即中止，避免載入模型或產生空 log / 空 SRT
+    media_path: Path | None = None
+    media_info: dict | None = None
+    offline_realtime = bool(getattr(args, "realtime", False)) and not bool(args.no_realtime)
+    if args.wav:
+        media_path = Path(args.wav).resolve()
+        try:
+            media_info = probe_media_audio(media_path)
+        except MediaInputError as e:
+            print(f"[ERROR] {e}", flush=True)
+            return 1
+
     loop = asyncio.get_running_loop()
     broadcaster = Broadcaster(loop)
 
@@ -1359,7 +1476,7 @@ async def run(args) -> int:
         console.write(f"[GLOSSARY] 已將 {len(extra_hw)} 個術語加入 ASR hotwords")
 
     export_cfg = cfg.get("export") or {}
-    srt_enabled = bool(export_cfg.get("srt_enabled", False)) or bool(args.srt)
+    srt_enabled = bool(export_cfg.get("srt_enabled", False)) or bool(args.srt) or bool(args.srt_out)
     raw_srt_mode = (args.srt_mode or str(export_cfg.get("srt_mode", "bilingual"))).strip().lower()
     if raw_srt_mode not in VALID_SRT_MODES:
         console.write(f"[SRT] 無效的 export.srt_mode '{raw_srt_mode}'，改用預設 'bilingual'")
@@ -1376,8 +1493,8 @@ async def run(args) -> int:
             else:
                 srt_path = srt_path.resolve()
             protected = {os.path.normcase(os.path.realpath(str(Path(args.config).resolve())))}
-            if args.wav:
-                protected.add(os.path.normcase(os.path.realpath(str(Path(args.wav).resolve()))))
+            if media_path is not None:
+                protected.add(os.path.normcase(os.path.realpath(str(media_path))))
             if os.path.normcase(os.path.realpath(str(srt_path))) in protected:
                 console.write(f"[SRT] 拒絕覆寫輸入或設定檔: {srt_path}")
                 console.close()
@@ -1386,6 +1503,18 @@ async def run(args) -> int:
             srt_path = transcript_dir / f"{session_name}.srt"
         srt_writer = SrtWriter(srt_path, mode=srt_mode)
         console.write(f"[SRT] 字幕匯出啟用（模式: {srt_mode}），路徑: {srt_path}")
+    elif media_path is not None:
+        console.write(
+            "[SRT] 目前未啟用 SRT 匯出（export.srt_enabled=false）；"
+            "若要輸出 .srt 請加上 --srt 或 --srt-out <檔案>"
+        )
+
+    progress = {
+        "decoded_sec": 0.0,
+        "total_sec": media_info["duration_sec"] if media_info else None,
+        "asr_sec": 0.0,
+        "done_sec": 0.0,
+    }
 
     def on_utterance(audio: np.ndarray, dur: float,
                      start_ts: float = 0.0, end_ts: float = 0.0):
@@ -1394,6 +1523,9 @@ async def run(args) -> int:
         asr_q.put(("final", counters["seq"], audio, dur, start_ts, end_ts))
 
     def on_partial_tick(audio: np.ndarray):
+        # 離線全速轉檔不跑 partial，減少無謂解碼與翻譯
+        if media_path is not None and not offline_realtime:
+            return
         if asr_gate.any():
             return  # 已切句、final 待解，不必再做 provisional
         asr_q.put(("partial", counters["seq"] + 1, audio, 0.0, 0.0, 0.0))
@@ -1442,6 +1574,14 @@ async def run(args) -> int:
 
     def asr_publish(stage: str, data: dict):
         # ASR 事件 -> 合併緩衝 / 翻譯佇列轉發（final_ja / partial）
+        if stage in ("final_ja", "drop"):
+            progress["asr_sec"] = max(
+                progress["asr_sec"], float(data.get("end_ts", 0.0))
+            )
+            if not enable_translate:
+                progress["done_sec"] = max(
+                    progress["done_sec"], progress["asr_sec"]
+                )
         if stage == "final_ja":
             merger.push(data)
             return
@@ -1460,6 +1600,9 @@ async def run(args) -> int:
     def llm_publish(stage_out: str, data: dict):
         # LLM 事件（final_zh / 含 zh 的 partial）只輸出，不再回饋佇列
         if stage_out == "final_zh":
+            progress["done_sec"] = max(
+                progress["done_sec"], float(data.get("end_ts", 0.0))
+            )
             console.write(f"[{now_ts()}] ZH  {data['zh']}  (LLM {data.get('t')}s)")
             if srt_writer is not None:
                 srt_writer.add(
@@ -1543,42 +1686,92 @@ async def run(args) -> int:
     await site.start()
     console.write("[S] 待命中：瀏覽器開 http://%s:%d/ 並在目標分頁點擴充功能圖示"
                   % (host, port))
-    wav_done = {"flag": False}
+    wav_state = {"done": False, "error": None}
 
-    def wav_wrapper():
+    def media_wrapper():
         try:
-            wav_source(src_path, int(args.wav_sr),
-                       lambda b: push_int16(state, b), not args.no_realtime)
-        except Exception as e:
-            console.write(f"[S] WAV 餵音失敗: {e}")
-        wav_done["flag"] = True
+            def _on_prog(sec: float):
+                progress["decoded_sec"] = sec
 
+            actual_dur = decode_media_audio(
+                media_path,
+                TARGET_SR,
+                lambda b: state["pcm_q"].put(b.astype(np.float32) / 32768.0),
+                offline_realtime,
+                on_progress=_on_prog,
+            )
+            if progress["total_sec"] is None or actual_dur > progress["total_sec"]:
+                progress["total_sec"] = actual_dur
+        except Exception as e:
+            wav_state["error"] = str(e)
+            console.write(f"[S] 影音解碼失敗: {e}")
+        wav_state["done"] = True
+
+    def _log_progress(force: bool = False):
+        tot = progress["total_sec"]
+        proc = max(progress["done_sec"], progress["asr_sec"] * 0.5)
+        if tot and tot > 0:
+            proc_show = min(progress["done_sec"], tot) if progress["done_sec"] > 0 else min(proc, tot)
+            pct = min(100.0, (proc_show / tot) * 100.0)
+            console.write(
+                f"[進度] 已處理 {proc_show:.1f}s / {tot:.1f}s ({pct:.0f}%) "
+                f"| 解碼:{progress['decoded_sec']:.1f}s ASR待解:{asr_q.qsize()} LLM待譯:{trans_q.qsize()}",
+                to_file=False,
+            )
+        elif force:
+            console.write(
+                f"[進度] 已處理 {progress['done_sec']:.1f}s / 未知 "
+                f"| 解碼:{progress['decoded_sec']:.1f}s ASR待解:{asr_q.qsize()} LLM待譯:{trans_q.qsize()}",
+                to_file=False,
+            )
+
+    exit_code = 0
     try:
-        if args.wav:
-            src_path = Path(args.wav).resolve()
-            if not src_path.exists():
-                console.write(f"[S] 找不到音訊檔 {src_path}")
+        if media_path is not None:
+            dur_desc = f"{progress['total_sec']:.1f}s" if progress["total_sec"] else "未知"
+            console.write(
+                f"[S] 本機影音轉錄: {media_path.name}（{media_info['codec']}, "
+                f"總時長 {dur_desc}, {'1x實時' if offline_realtime else '全速'}）"
+            )
+            threading.Thread(target=media_wrapper, daemon=True, name="media-src").start()
+
+            last_prog_t = time.monotonic()
+            # 等音訊解碼完成，期間定期回報進度並檢查異常
+            while not wav_state["done"]:
+                if asr_worker.load_failed or (enable_translate and translator.load_failed):
+                    exit_code = 1
+                    break
+                if time.monotonic() - last_prog_t >= 1.5:
+                    _log_progress()
+                    last_prog_t = time.monotonic()
+                await asyncio.sleep(0.3)
+
+            if wav_state["error"] or exit_code != 0:
                 return 1
-            state["rs"] = StreamingResampler(int(args.wav_sr), TARGET_SR)
-            console.write(f"[S] WAV 模擬輸入: {src_path.name}（{args.wav_sr} Hz -> 16k）"
-                          + ("" if args.no_realtime else "（實時節奏）"))
-            threading.Thread(target=wav_wrapper, daemon=True, name="wav-src").start()
-            # 等音檔放完，先 flush VAD 尾段，再讓 ASR / 合併緩衝 / 翻譯把殘留工作清空
-            while not wav_done["flag"]:
-                await asyncio.sleep(0.5)
+
             state["pcm_q"].put(None)
-            vad_thread.join(timeout=5.0)
+            vad_thread.join(timeout=10.0)
+
             settled = 0
             while settled < 2:
-                if asr_q.qsize() == 0:
+                if asr_worker.load_failed or (enable_translate and translator.load_failed):
+                    return 1
+                if asr_q.empty() and not asr_worker.busy:
                     merger.flush()
-                if asr_q.qsize() == 0 and not merger.has_pending() \
-                        and trans_q.qsize() == 0:
+                if (asr_q.empty() and not asr_worker.busy
+                        and not merger.has_pending()
+                        and trans_q.empty()
+                        and (not enable_translate or not translator.busy)):
                     settled += 1
                 else:
                     settled = 0
+                if time.monotonic() - last_prog_t >= 1.5:
+                    _log_progress()
+                    last_prog_t = time.monotonic()
                 await asyncio.sleep(0.5)
-            await asyncio.sleep(3.0)  # 留緩衝給最後一段
+
+            tot = progress["total_sec"] or progress["decoded_sec"]
+            console.write(f"[進度] 完成 {tot:.1f}s / {tot:.1f}s (100%)", to_file=False)
         else:
             try:
                 while True:
@@ -1599,7 +1792,7 @@ async def run(args) -> int:
         await runner.cleanup()
         console.write(f"[S] 結束，共輸出 {broadcaster.segments} 段字幕")
         console.close()
-    return 0
+    return exit_code
 
 
 def parse_args(argv=None):
@@ -1607,10 +1800,14 @@ def parse_args(argv=None):
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--host", default=None)
-    ap.add_argument("--wav", default=None, help="音訊檔模擬串流輸入（測試用）")
-    ap.add_argument("--wav-sr", default=48000, help="--wav 檔案取樣率（預設 48000）")
+    ap.add_argument("--wav", "--media", dest="wav", default=None,
+                    help="本機影音檔離線轉錄（支援 mp4/mp3/m4a/wav 等，預設全速）")
+    ap.add_argument("--wav-sr", default=48000,
+                    help="相容保留參數（離線影音已自動轉 16k）")
+    ap.add_argument("--realtime", action="store_true",
+                    help="--wav/--media 模式改以 1x 實時節奏餵音")
     ap.add_argument("--no-realtime", action="store_true",
-                    help="--wav 模式不按實時節奏餵音")
+                    help="--wav/--media 模式不按實時節奏餵音（目前為預設）")
     ap.add_argument("--srt", action="store_true",
                     help="強制啟用同步匯出 .srt 字幕")
     ap.add_argument("--srt-mode", choices=list(VALID_SRT_MODES), default=None,
