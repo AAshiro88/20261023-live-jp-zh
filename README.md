@@ -106,6 +106,7 @@ OBS：加「瀏覽器」來源，網址 `http://127.0.0.1:8850/?obs=1`，勾「�
 python live_translate.py --wav 檔案.wav            # 實時節奏模擬串流
 python live_translate.py --wav 檔案.wav --no-realtime  # 全速餵（量測箱）
 python live_translate.py --config config.large-v3.json --wav 檔案.wav  # 指定 ASR 設定
+python live_translate.py --wav 檔案.wav --no-realtime --srt --srt-mode bilingual  # 同步輸出 .srt
 ```
 
 不帶 `--config` 時預設讀 `config.json`（KotobaWhisper）。
@@ -167,6 +168,8 @@ python collect_terms.py --min-katakana-len 4 --stopwords my_sw.txt --format json
 | `glossary.misheard_enabled` | 啟用「常見誤辨」ASR 後、翻譯前文字修正（預設 `true`） |
 | `glossary.apply_to_partial` | partial 即時預覽是否也套用誤辨替換（預設 `false`） |
 | `glossary.term_as_hotwords` | 將術語表 `term` 加入 ASR `hotwords`（預設 `false`） |
+| `export.srt_enabled` | 直播或 `--wav` 期間同步輸出 `.srt` 字幕（預設 `false`，亦可用 `--srt` 暫時啟用） |
+| `export.srt_mode` | `.srt` 字幕內容模式：`bilingual`（日＋中，預設）、`zh`（僅中文）、`ja`（僅日文），可用 `--srt-mode` 覆寫 |
 | `separation.enabled` | 歌曲模式：定稿前做人聲分離（預設關閉，`config.song.json` 開啟） |
 | `separation.model_path` / `model_url` / `model_sha256` | 分離模型（UVR-MDX-NET-Inst_HQ_3）路徑、下載網址與驗證雜湊 |
 | `separation.device` | `cpu`（預設；定稿多等約 1–3s）或 `cuda`（需 onnxruntime-gpu） |

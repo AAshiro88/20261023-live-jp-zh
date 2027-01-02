@@ -95,6 +95,114 @@ class Console:
 
 
 # --------------------------------------------------------------------------- #
+# SRT 字幕匯出
+# --------------------------------------------------------------------------- #
+
+VALID_SRT_MODES = ("bilingual", "zh", "ja")
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    """將秒數轉為 SRT 標準時間戳 HH:MM:SS,mmm。"""
+    total_ms = max(0, int(round(float(seconds) * 1000)))
+    total_sec, ms = divmod(total_ms, 1000)
+    total_min, secs = divmod(total_sec, 60)
+    hours, minutes = divmod(total_min, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+class SrtWriter:
+    """同步將 final 字幕寫入 SRT 檔，並確保時間軸不重疊、序號連貫。"""
+
+    def __init__(self, path: Path, mode: str = "bilingual"):
+        if mode not in VALID_SRT_MODES:
+            raise ValueError(f"無效的 SRT 模式: {mode}")
+        self.path = Path(path)
+        self.mode = mode
+        self._lock = threading.Lock()
+        self._file = None
+        self._index = 0
+        self._pending: dict | None = None
+        self._closed = False
+
+    @staticmethod
+    def _sanitize_line(text: str) -> str:
+        return re.sub(r"[\r\n]+", " ", str(text)).strip()
+
+    def _build_lines(self, ja: str, zh: str) -> list[str]:
+        ja_line = self._sanitize_line(ja)
+        zh_line = self._sanitize_line(zh)
+        if self.mode == "zh":
+            return [zh_line] if zh_line else []
+        if self.mode == "ja":
+            return [ja_line] if ja_line else []
+        lines: list[str] = []
+        if ja_line:
+            lines.append(ja_line)
+        if zh_line:
+            lines.append(zh_line)
+        return lines
+
+    def _write_cue_locked(self, cue: dict) -> None:
+        if self._file is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = open(self.path, "w", encoding="utf-8", newline="\n")
+        self._index += 1
+        start_str = format_srt_timestamp(cue["start_ms"] / 1000.0)
+        end_str = format_srt_timestamp(cue["end_ms"] / 1000.0)
+        body = "\n".join(cue["lines"])
+        self._file.write(f"{self._index}\n{start_str} --> {end_str}\n{body}\n\n")
+        self._file.flush()
+
+    def add(self, start_ts: float, end_ts: float, ja: str, zh: str) -> None:
+        lines = self._build_lines(ja, zh)
+        if not lines:
+            return
+        start_ms = max(0, int(round(float(start_ts) * 1000)))
+        raw_end_ms = int(round(float(end_ts) * 1000))
+        end_ms = raw_end_ms if raw_end_ms > start_ms else (start_ms + 100)
+
+        with self._lock:
+            if self._closed:
+                return
+            if self._pending is not None:
+                prev = self._pending
+                if start_ms > prev["start_ms"]:
+                    # 終點為定稿時間或下一句開始，取較早者避免時間軸重疊
+                    prev["end_ms"] = min(prev["end_ms"], start_ms)
+                else:
+                    prev["end_ms"] = max(prev["end_ms"], prev["start_ms"] + 1)
+                    start_ms = prev["end_ms"]
+                    end_ms = max(end_ms, start_ms + 1)
+                self._write_cue_locked(prev)
+            self._pending = {
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "lines": lines,
+            }
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._pending is not None:
+                self._write_cue_locked(self._pending)
+                self._pending = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._pending is not None:
+                self._write_cue_locked(self._pending)
+                self._pending = None
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+
+    @property
+    def cue_count(self) -> int:
+        with self._lock:
+            return self._index + (1 if self._pending is not None else 0)
+
+
+# --------------------------------------------------------------------------- #
 # 重取樣：48k -> 16k（整數倍 FIR 抽取；非整數倍用 resample_poly 區塊退化）
 # --------------------------------------------------------------------------- #
 
@@ -254,6 +362,11 @@ class StreamVAD:
         if dur < self.min_speech_ms / 1000.0:
             return  # 太短丟棄
         self.on_utterance(audio, dur, speech_start_sec, speech_end_sec)
+
+    def flush(self):
+        """串流結束時送出尚未遇足靜音的最後一段語音。"""
+        if self.triggered and self.speech:
+            self.finalize(True)
 
 
 # --------------------------------------------------------------------------- #
@@ -941,7 +1054,11 @@ class Translator(threading.Thread):
             job = self.q.get()
             if job is None:
                 return
-            kind, seq, text = job
+            if len(job) >= 4:
+                kind, seq, text, meta = job[0], job[1], job[2], (job[3] or {})
+            else:
+                kind, seq, text = job
+                meta = {}
             # 有 final 在排隊時，排隊中的 partial 讓位（partial 只是過渡顯示）
             if kind == "partial" and self.gate.any():
                 continue
@@ -966,8 +1083,11 @@ class Translator(threading.Thread):
                 if kind == "final_ja" and zh:
                     self.hist.append((text, zh))
                 out_stage = "final_zh" if kind == "final_ja" else "partial"
-                self.publish(out_stage, {"seq": seq, "ja": text, "zh": zh,
-                                         "t": round(dt, 2)})
+                payload = {"seq": seq, "ja": text, "zh": zh, "t": round(dt, 2)}
+                if out_stage == "final_zh" and "start_ts" in meta and "end_ts" in meta:
+                    payload["start_ts"] = round(float(meta["start_ts"]), 3)
+                    payload["end_ts"] = round(float(meta["end_ts"]), 3)
+                self.publish(out_stage, payload)
             except Exception as e:
                 self.console.write(f"[LLM] 翻譯失敗: {e}")
 
@@ -1238,6 +1358,35 @@ async def run(args) -> int:
     if extra_hw:
         console.write(f"[GLOSSARY] 已將 {len(extra_hw)} 個術語加入 ASR hotwords")
 
+    export_cfg = cfg.get("export") or {}
+    srt_enabled = bool(export_cfg.get("srt_enabled", False)) or bool(args.srt)
+    raw_srt_mode = (args.srt_mode or str(export_cfg.get("srt_mode", "bilingual"))).strip().lower()
+    if raw_srt_mode not in VALID_SRT_MODES:
+        console.write(f"[SRT] 無效的 export.srt_mode '{raw_srt_mode}'，改用預設 'bilingual'")
+        srt_mode = "bilingual"
+    else:
+        srt_mode = raw_srt_mode
+
+    srt_writer: SrtWriter | None = None
+    if srt_enabled:
+        if args.srt_out:
+            srt_path = Path(args.srt_out)
+            if not srt_path.is_absolute():
+                srt_path = (Path.cwd() / srt_path).resolve()
+            else:
+                srt_path = srt_path.resolve()
+            protected = {os.path.normcase(os.path.realpath(str(Path(args.config).resolve())))}
+            if args.wav:
+                protected.add(os.path.normcase(os.path.realpath(str(Path(args.wav).resolve()))))
+            if os.path.normcase(os.path.realpath(str(srt_path))) in protected:
+                console.write(f"[SRT] 拒絕覆寫輸入或設定檔: {srt_path}")
+                console.close()
+                return 1
+        else:
+            srt_path = transcript_dir / f"{session_name}.srt"
+        srt_writer = SrtWriter(srt_path, mode=srt_mode)
+        console.write(f"[SRT] 字幕匯出啟用（模式: {srt_mode}），路徑: {srt_path}")
+
     def on_utterance(audio: np.ndarray, dur: float,
                      start_ts: float = 0.0, end_ts: float = 0.0):
         counters["seq"] += 1
@@ -1261,9 +1410,14 @@ async def run(args) -> int:
         fixed_ja, hits = glossary.apply_misheard(raw_ja, is_partial=False)
         if hits:
             console.write(f"[{now_ts()}] FIX #{data['seq']} JA {fixed_ja}")
+        start_ts = float(data.get("start_ts", 0.0))
+        end_ts = float(data.get("end_ts", start_ts + float(data.get("dur", 0.0))))
         if enable_translate:
             llm_gate.add()
-            trans_q.put(("final_ja", data["seq"], fixed_ja))
+            trans_q.put(("final_ja", data["seq"], fixed_ja,
+                         {"start_ts": start_ts, "end_ts": end_ts}))
+        elif srt_writer is not None:
+            srt_writer.add(start_ts, end_ts, fixed_ja, "")
         broadcaster.publish("final_ja", {
             "seq": data["seq"],
             "ja": fixed_ja,
@@ -1307,6 +1461,13 @@ async def run(args) -> int:
         # LLM 事件（final_zh / 含 zh 的 partial）只輸出，不再回饋佇列
         if stage_out == "final_zh":
             console.write(f"[{now_ts()}] ZH  {data['zh']}  (LLM {data.get('t')}s)")
+            if srt_writer is not None:
+                srt_writer.add(
+                    float(data.get("start_ts", 0.0)),
+                    float(data.get("end_ts", 0.0)),
+                    str(data.get("ja", "")),
+                    str(data.get("zh", "")),
+                )
         else:
             console.write(f"[{now_ts()}] PRZ {data.get('zh', '')}",
                           to_file=False)
@@ -1323,6 +1484,10 @@ async def run(args) -> int:
         while True:
             pcm = state["pcm_q"].get()
             if pcm is None:
+                try:
+                    vad.flush()
+                except Exception as e:
+                    console.write(f"[VAD] flush 失敗: {e}")
                 break
             try:
                 vad.feed(pcm)
@@ -1369,7 +1534,8 @@ async def run(args) -> int:
     translator.start()
     if enable_translate:
         trans_q.put(("warmup", 0, ""))
-    threading.Thread(target=vad_feeder, daemon=True, name="vad-feed").start()
+    vad_thread = threading.Thread(target=vad_feeder, daemon=True, name="vad-feed")
+    vad_thread.start()
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1397,9 +1563,11 @@ async def run(args) -> int:
             console.write(f"[S] WAV 模擬輸入: {src_path.name}（{args.wav_sr} Hz -> 16k）"
                           + ("" if args.no_realtime else "（實時節奏）"))
             threading.Thread(target=wav_wrapper, daemon=True, name="wav-src").start()
-            # 等音檔放完，並讓 ASR / 合併緩衝 / 翻譯把殘留工作清空
+            # 等音檔放完，先 flush VAD 尾段，再讓 ASR / 合併緩衝 / 翻譯把殘留工作清空
             while not wav_done["flag"]:
                 await asyncio.sleep(0.5)
+            state["pcm_q"].put(None)
+            vad_thread.join(timeout=5.0)
             settled = 0
             while settled < 2:
                 if asr_q.qsize() == 0:
@@ -1422,6 +1590,12 @@ async def run(args) -> int:
         merger.close()
         if enable_translate:
             translator.stop()
+            translator.join(timeout=10.0)
+        if srt_writer is not None:
+            srt_count = srt_writer.cue_count
+            srt_writer.close()
+            if srt_count > 0:
+                console.write(f"[SRT] 已寫入 {srt_count} 段字幕至 {srt_writer.path}")
         await runner.cleanup()
         console.write(f"[S] 結束，共輸出 {broadcaster.segments} 段字幕")
         console.close()
@@ -1437,6 +1611,12 @@ def parse_args(argv=None):
     ap.add_argument("--wav-sr", default=48000, help="--wav 檔案取樣率（預設 48000）")
     ap.add_argument("--no-realtime", action="store_true",
                     help="--wav 模式不按實時節奏餵音")
+    ap.add_argument("--srt", action="store_true",
+                    help="強制啟用同步匯出 .srt 字幕")
+    ap.add_argument("--srt-mode", choices=list(VALID_SRT_MODES), default=None,
+                    help="覆寫 SRT 字幕模式（bilingual / zh / ja）")
+    ap.add_argument("--srt-out", default=None,
+                    help="覆寫輸出 .srt 檔案路徑")
     return ap.parse_args(argv)
 
 

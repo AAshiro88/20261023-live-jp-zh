@@ -64,5 +64,9 @@
     "opencc_config": "s2twp",
     "transcript_dir": "transcript",
     "max_lines_on_page": 12
+  },
+  "export": {
+    "srt_enabled": false,
+    "srt_mode": "bilingual"
   }
 }
