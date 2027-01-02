@@ -287,7 +287,8 @@ class FinalGate:
 
 class AsrWorker(threading.Thread):
     def __init__(self, cfg: dict, console: Console, job_q: "queue.Queue", publish,
-                 gate: FinalGate, separator=None):
+                 gate: FinalGate, separator=None,
+                 extra_hotwords: list[str] | None = None):
         super().__init__(daemon=True, name="asr")
         self.cfg = cfg
         self.console = console
@@ -295,6 +296,7 @@ class AsrWorker(threading.Thread):
         self.publish = publish
         self.gate = gate
         self.separator = separator
+        self.extra_hotwords = list(extra_hotwords) if extra_hotwords else []
         self.model = None
         self.last_final = ""
 
@@ -331,7 +333,14 @@ class AsrWorker(threading.Thread):
             # 字幕不需要時間戳；關掉可省下不少解碼時間
             without_timestamps=bool(w.get("without_timestamps", True)),
         )
-        hw = w.get("hotwords") or []
+        raw_hw = list(w.get("hotwords") or []) + self.extra_hotwords
+        hw: list[str] = []
+        seen_hw: set[str] = set()
+        for item in raw_hw:
+            word = str(item).strip()
+            if word and word not in seen_hw:
+                seen_hw.add(word)
+                hw.append(word)
         if hw:
             kw["hotwords"] = " ".join(hw)
         return kw
@@ -600,12 +609,205 @@ class SegmentMerger:
 
 
 # --------------------------------------------------------------------------- #
+# 術語表管理（固定譯法 + 常見誤辨修正 + 選用 hotwords）
+# --------------------------------------------------------------------------- #
+
+class Glossary:
+    """管理術語表，支援新陣列格式、物件包裝格式與舊鍵值對格式。"""
+
+    def __init__(
+        self,
+        entries: list[dict] | None = None,
+        *,
+        misheard_enabled: bool = True,
+        apply_to_partial: bool = False,
+        term_as_hotwords: bool = False,
+        console: Console | None = None,
+    ):
+        self.misheard_enabled = bool(misheard_enabled)
+        self.apply_to_partial = bool(apply_to_partial)
+        self.term_as_hotwords = bool(term_as_hotwords)
+        self._console = console
+
+        self.entries: list[dict] = []
+        self.translations: dict[str, str] = {}
+        self.misheard_map: dict[str, str] = {}
+        self.hotwords: list[str] = []
+        self._seen_hotwords: set[str] = set()
+
+        for entry in (entries or []):
+            self._add_entry(entry)
+
+        self._pattern: re.Pattern | None = None
+        if self.misheard_map:
+            # 依長度由長到短排序，避免短詞先匹配切壞長詞
+            sorted_keys = sorted(self.misheard_map.keys(), key=lambda k: (-len(k), k))
+            self._pattern = re.compile("|".join(re.escape(k) for k in sorted_keys))
+
+    def _warn(self, msg: str) -> None:
+        if self._console is not None:
+            self._console.write(msg)
+        else:
+            print(msg, flush=True)
+
+    def _add_entry(self, entry: dict) -> None:
+        term = str(entry.get("term") or "").strip()
+        if not term:
+            return
+        translation = str(entry.get("translation") or "").strip()
+        raw_misheard = entry.get("misheard")
+        if isinstance(raw_misheard, str):
+            raw_list = [raw_misheard]
+        elif isinstance(raw_misheard, list):
+            raw_list = raw_misheard
+        else:
+            raw_list = []
+
+        cleaned_misheard: list[str] = []
+        for item in raw_list:
+            if not isinstance(item, str):
+                continue
+            m = item.strip()
+            if not m or m == term:
+                continue
+            existing = self.misheard_map.get(m)
+            if existing is not None:
+                if existing != term:
+                    self._warn(
+                        f"[GLOSSARY] 警告：誤辨詞 '{m}' 重複對應 '{existing}' 與 '{term}'，"
+                        f"以第一筆 '{existing}' 為準"
+                    )
+                continue
+            self.misheard_map[m] = term
+            cleaned_misheard.append(m)
+
+        if translation:
+            self.translations[term] = translation
+        if term not in self._seen_hotwords:
+            self._seen_hotwords.add(term)
+            self.hotwords.append(term)
+
+        self.entries.append({
+            "term": term,
+            "translation": translation,
+            "misheard": cleaned_misheard,
+        })
+
+    @staticmethod
+    def _parse_data(data) -> list[dict]:
+        """將新舊格式 JSON 資料正規化為詞條清單。"""
+        items: list[dict] = []
+        if isinstance(data, list):
+            for el in data:
+                if isinstance(el, dict):
+                    items.append(el)
+            return items
+
+        if isinstance(data, dict):
+            # 新物件包裝格式：{"terms": [...]} 或 {"entries": [...]}
+            for list_key in ("terms", "entries"):
+                if isinstance(data.get(list_key), list):
+                    for el in data[list_key]:
+                        if isinstance(el, dict):
+                            items.append(el)
+                    return items
+            # 舊鍵值對格式：{"terms": {"日": "中"}} 或頂層 {"日": "中"}
+            src = data.get("terms") if isinstance(data.get("terms"), dict) else data
+            if isinstance(src, dict):
+                for k, v in src.items():
+                    if isinstance(k, str) and isinstance(v, str) \
+                            and not k.startswith("_") \
+                            and k.strip() and v.strip():
+                        items.append({
+                            "term": k.strip(),
+                            "translation": v.strip(),
+                            "misheard": [],
+                        })
+        return items
+
+    @classmethod
+    def from_config(
+        cls,
+        cfg: dict,
+        console: Console | None = None,
+        glossary_path_override: str | None = None,
+    ) -> "Glossary":
+        t_cfg = cfg.get("translate") or {}
+        g_cfg = cfg.get("glossary") or {}
+        entries: list[dict] = []
+
+        raw_path = (glossary_path_override if glossary_path_override is not None
+                    else (t_cfg.get("glossary_path") or "")).strip()
+        if raw_path:
+            p = Path(raw_path)
+            if not p.is_absolute():
+                # 優先檢查相對當前目錄（供覆寫參數用），否則相對於 BASE_DIR
+                if glossary_path_override is not None and p.exists():
+                    p = p.resolve()
+                else:
+                    p = BASE_DIR / p
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    entries.extend(cls._parse_data(data))
+                except Exception as e:
+                    msg = f"[GLOSSARY] 名詞表載入失敗，已略過: {e}"
+                    if console is not None:
+                        console.write(msg)
+                    else:
+                        print(msg, flush=True)
+
+        # 允許設定檔內的 translate.glossary 補充或覆寫
+        inline = t_cfg.get("glossary")
+        if inline is not None:
+            entries.extend(cls._parse_data(inline))
+
+        obj = cls(
+            entries,
+            misheard_enabled=bool(g_cfg.get("misheard_enabled", True)),
+            apply_to_partial=bool(g_cfg.get("apply_to_partial", False)),
+            term_as_hotwords=bool(g_cfg.get("term_as_hotwords", False)),
+            console=console,
+        )
+        if obj.entries and console is not None:
+            console.write(
+                f"[GLOSSARY] 已載入名詞表：固定譯法 {len(obj.translations)} 條，"
+                f"誤辨規則 {len(obj.misheard_map)} 條"
+            )
+        return obj
+
+    def apply_misheard(
+        self,
+        text: str,
+        is_partial: bool = False,
+    ) -> tuple[str, list[tuple[str, str]]]:
+        """將文本中的常見誤辨寫法替換為正確寫法（單次掃描，長詞優先）。"""
+        if not text or not self.misheard_enabled:
+            return text, []
+        if is_partial and not self.apply_to_partial:
+            return text, []
+        if self._pattern is None:
+            return text, []
+
+        hits: list[tuple[str, str]] = []
+
+        def _replace(match: re.Match) -> str:
+            matched = match.group(0)
+            target = self.misheard_map[matched]
+            hits.append((matched, target))
+            return target
+
+        fixed = self._pattern.sub(_replace, text)
+        return fixed, hits
+
+
+# --------------------------------------------------------------------------- #
 # 翻譯執行緒（llama.cpp + OpenCC）
 # --------------------------------------------------------------------------- #
 
 class Translator(threading.Thread):
     def __init__(self, cfg: dict, out_cfg: dict, console: Console, job_q: "queue.Queue",
-                 publish, gate: FinalGate):
+                 publish, gate: FinalGate, glossary: Glossary | None = None):
         super().__init__(daemon=True, name="llm")
         self.cfg = cfg
         self.out_cfg = out_cfg
@@ -618,39 +820,13 @@ class Translator(threading.Thread):
         history_turns = max(0, int(cfg.get("history_turns", 3)))
         self.hist: deque = deque(maxlen=history_turns)
         self.converter = None
-        self.glossary = self._load_glossary(cfg)
+        if glossary is not None:
+            self.glossary = dict(glossary.translations)
+        else:
+            self.glossary = Glossary.from_config(
+                {"translate": cfg}, console=self.console
+            ).translations
         self.system_prompt = self._build_system_prompt()
-
-    def _load_glossary(self, cfg: dict) -> dict[str, str]:
-        terms: dict[str, str] = {}
-        raw_path = (cfg.get("glossary_path") or "").strip()
-        if raw_path:
-            p = Path(raw_path)
-            if not p.is_absolute():
-                p = BASE_DIR / p
-            if p.exists():
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    src = data.get("terms") if isinstance(data.get("terms"), dict) else data
-                    if isinstance(src, dict):
-                        for k, v in src.items():
-                            if isinstance(k, str) and isinstance(v, str) \
-                                    and not k.startswith("_") \
-                                    and k.strip() and v.strip():
-                                terms[k.strip()] = v.strip()
-                except Exception as e:
-                    self.console.write(f"[LLM] 名詞表載入失敗，已略過: {e}")
-        # 允許設定檔內的 glossary 覆寫或補充
-        inline = cfg.get("glossary")
-        if isinstance(inline, dict):
-            for k, v in inline.items():
-                if isinstance(k, str) and isinstance(v, str) \
-                        and not k.startswith("_") \
-                        and k.strip() and v.strip():
-                    terms[k.strip()] = v.strip()
-        if terms:
-            self.console.write(f"[LLM] 已載入名詞表 {len(terms)} 條")
-        return terms
 
     def _build_system_prompt(self) -> str:
         if not self.glossary:
@@ -1057,6 +1233,10 @@ async def run(args) -> int:
 
     enable_translate = bool(cfg["translate"].get("enabled", True))
     skip_threshold = int(cfg["translate"].get("skip_if_pending", 3))
+    glossary = Glossary.from_config(cfg, console=console)
+    extra_hw = glossary.hotwords if glossary.term_as_hotwords else []
+    if extra_hw:
+        console.write(f"[GLOSSARY] 已將 {len(extra_hw)} 個術語加入 ASR hotwords")
 
     def on_utterance(audio: np.ndarray, dur: float,
                      start_ts: float = 0.0, end_ts: float = 0.0):
@@ -1070,25 +1250,31 @@ async def run(args) -> int:
         asr_q.put(("partial", counters["seq"] + 1, audio, 0.0, 0.0, 0.0))
 
     def emit_final_ja(data: dict):
+        raw_ja = data["ja"]
         if int(data.get("merged_count", 1)) > 1:
             console.write(
                 f"[{now_ts()}] MRG #{data['seq']} "
                 f"(併{data['merged_count']}段 語音{data['dur']:.1f}s) "
-                f"JA {data['ja']}"
+                f"JA {raw_ja}"
             )
+        # 在短句合併完成後、送翻譯前執行常見誤辨替換；log 保留原始 ASR 與修正後文本
+        fixed_ja, hits = glossary.apply_misheard(raw_ja, is_partial=False)
+        if hits:
+            console.write(f"[{now_ts()}] FIX #{data['seq']} JA {fixed_ja}")
         if enable_translate:
             llm_gate.add()
-            trans_q.put(("final_ja", data["seq"], data["ja"]))
+            trans_q.put(("final_ja", data["seq"], fixed_ja))
         broadcaster.publish("final_ja", {
             "seq": data["seq"],
-            "ja": data["ja"],
+            "ja": fixed_ja,
             "dur": round(float(data.get("dur", 0.0)), 2),
             "decode": round(float(data.get("decode", 0.0)), 2),
         })
 
     def on_merge_preview(seq: int, text: str):
         # 暫存等待合併期間維持日文預覽，避免畫面空白
-        broadcaster.publish("partial", {"seq": seq, "ja": text, "t": 0.0})
+        preview_ja, _ = glossary.apply_misheard(text, is_partial=True)
+        broadcaster.publish("partial", {"seq": seq, "ja": preview_ja, "t": 0.0})
 
     merge_cfg = cfg.get("merge") or {}
     merger = SegmentMerger(merge_cfg, emit_final_ja, on_merge_preview)
@@ -1105,10 +1291,14 @@ async def run(args) -> int:
         if stage == "final_ja":
             merger.push(data)
             return
-        if stage == "partial" and enable_translate:
-            if not llm_gate.any() and trans_q.qsize() < skip_threshold:
-                trans_q.put(("partial", data["seq"], data["ja"]))
         if stage == "partial":
+            fixed_ja, _ = glossary.apply_misheard(
+                data.get("ja", ""), is_partial=True
+            )
+            if fixed_ja != data.get("ja", ""):
+                data = {**data, "ja": fixed_ja}
+            if enable_translate and not llm_gate.any() and trans_q.qsize() < skip_threshold:
+                trans_q.put(("partial", data["seq"], data["ja"]))
             console.write(f"[{now_ts()}] PR  {data.get('ja', '')}  ({data.get('t')}s)",
                           to_file=False)
         broadcaster.publish(stage, data)
@@ -1123,9 +1313,9 @@ async def run(args) -> int:
         broadcaster.publish(stage_out, data)
 
     asr_worker = AsrWorker(cfg["asr"], console, asr_q, asr_publish, asr_gate,
-                           separator)
+                           separator, extra_hotwords=extra_hw)
     translator = Translator(cfg["translate"], cfg["output"], console, trans_q,
-                            llm_publish, llm_gate)
+                            llm_publish, llm_gate, glossary=glossary)
 
     vad = StreamVAD(cfg["vad"], on_utterance, on_partial_tick)
 

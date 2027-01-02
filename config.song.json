@@ -64,6 +64,11 @@
     "glossary_path": "glossary.json",
     "skip_if_pending": 3
   },
+  "glossary": {
+    "misheard_enabled": true,
+    "apply_to_partial": false,
+    "term_as_hotwords": false
+  },
   "output": {
     "opencc_config": "s2twp",
     "transcript_dir": "transcript",

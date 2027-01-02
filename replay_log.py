@@ -15,6 +15,7 @@ from live_translate import (
     BASE_DIR,
     Console,
     FinalGate,
+    Glossary,
     SegmentMerger,
     Translator,
     load_config,
@@ -124,6 +125,7 @@ def replay_one(
     translator: Translator | None,
     only_merged: bool,
     summary_only: bool,
+    glossary: Glossary | None = None,
 ) -> tuple[dict, list[str]]:
     """回放單一 log 並回傳 (統計 dict, 輸出行 list)。"""
     seq_map = {s["seq"]: s for s in segments}
@@ -162,6 +164,7 @@ def replay_one(
     new_en_cnt = 0
     new_kana_cnt = 0
     leak_cnt = 0
+    misheard_hits = 0
 
     out_lines: list[str] = []
     if not summary_only:
@@ -180,14 +183,21 @@ def replay_one(
         tag = f"[合併 x{item['merged_count']}]" if is_merged else "[單段]"
         seq_desc = ", ".join(f"#{s['seq']}({s['dur']:.1f}s)" for s in src_segs)
 
+        fixed_ja = item["ja"]
+        hits: list[tuple[str, str]] = []
+        if glossary is not None:
+            fixed_ja, hits = glossary.apply_misheard(item["ja"], is_partial=False)
+            if hits:
+                misheard_hits += len(hits)
+
         new_zh = ""
         new_dt = 0.0
         if translator is not None:
             t0 = time.time()
-            new_zh = translator._translate(item["ja"])
+            new_zh = translator._translate(fixed_ja)
             new_dt = time.time() - t0
             if new_zh:
-                translator.hist.append((item["ja"], new_zh))
+                translator.hist.append((fixed_ja, new_zh))
             new_llm_times.append(new_dt)
             if LEAK_PAT.search(new_zh):
                 leak_cnt += 1
@@ -207,11 +217,16 @@ def replay_one(
                 )
             if is_merged:
                 out_lines.append(f"  合併日文   : {item['ja']}")
+            if hits:
+                hit_desc = ", ".join(f"{m}->{t}" for m, t in hits)
+                out_lines.append(f"  修正日文   : {fixed_ja}  (命中: {hit_desc})")
             if translator is not None:
                 out_lines.append(f"  新譯文     : {new_zh}  (LLM {new_dt:.2f}s)")
 
     if not summary_only:
         out_lines.append("\n" + "-" * 72)
+        if misheard_hits:
+            out_lines.append(f"誤辨修正命中: {misheard_hits} 次")
         if old_llm_times:
             out_lines.append(
                 f"舊版 LLM 平均耗時: {sum(old_llm_times) / len(old_llm_times):.3f}s"
@@ -237,6 +252,7 @@ def replay_one(
         "new_en": new_en_cnt,
         "old_kana": old_kana_cnt,
         "new_kana": new_kana_cnt,
+        "misheard_hits": misheard_hits,
     }
     return stats, out_lines
 
@@ -345,6 +361,8 @@ def main() -> int:
                     help="僅取符合條件中最新的 N 份 log（0 表示全部）")
     ap.add_argument("--config", default="config.all-gpu.json",
                     help="設定檔路徑")
+    ap.add_argument("--glossary", default="",
+                    help="選用：覆寫術語表路徑（方便離線測試不同詞表）")
     ap.add_argument("--limit", type=int, default=60,
                     help="每檔只回放前 N 段（0 表示全部，預設 60）")
     ap.add_argument("--no-llm", action="store_true",
@@ -386,6 +404,11 @@ def main() -> int:
         print("過濾後沒有可回放的 log（請檢查 --min-segments 或 log 內容）")
         return 1
 
+    glossary = Glossary.from_config(
+        cfg,
+        console=Console(None),
+        glossary_path_override=args.glossary.strip() or None,
+    )
     translator = None
     if not args.no_llm:
         console = Console(None)
@@ -396,6 +419,7 @@ def main() -> int:
             queue.Queue(),
             lambda *_a: None,
             FinalGate(),
+            glossary=glossary,
         )
         if not translator._load():
             return 1
@@ -415,6 +439,7 @@ def main() -> int:
             translator,
             only_merged=args.only_merged,
             summary_only=args.summary_only,
+            glossary=glossary,
         )
         all_stats.append(st)
         all_lines.extend(lines)

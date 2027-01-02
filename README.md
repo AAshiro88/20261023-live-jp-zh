@@ -154,6 +154,9 @@ python live_translate.py --config config.large-v3.json --wav 檔案.wav  # 指�
 | `translate.history_turns` | 附帶最近 N 條 `final` 給 LLM 參考（預設 3；越多越慢） |
 | `translate.glossary_path` | 共用固定譯法名詞表路徑（預設 `glossary.json`） |
 | `translate.skip_if_pending` | 積壓 partial 翻譯上限（預設 3） |
+| `glossary.misheard_enabled` | 啟用「常見誤辨」ASR 後、翻譯前文字修正（預設 `true`） |
+| `glossary.apply_to_partial` | partial 即時預覽是否也套用誤辨替換（預設 `false`） |
+| `glossary.term_as_hotwords` | 將術語表 `term` 加入 ASR `hotwords`（預設 `false`） |
 | `separation.enabled` | 歌曲模式：定稿前做人聲分離（預設關閉，`config.song.json` 開啟） |
 | `separation.model_path` / `model_url` / `model_sha256` | 分離模型（UVR-MDX-NET-Inst_HQ_3）路徑、下載網址與驗證雜湊 |
 | `separation.device` | `cpu`（預設；定稿多等約 1–3s）或 `cuda`（需 onnxruntime-gpu） |
@@ -223,8 +226,8 @@ C:\Users\ayore\.conda\envs\live-jp-zh\Scripts\pip.exe install ^
 | `config.large-v3.json` | large-v3 設定（選單第 1 項） |
 | `config.all-gpu.json` | KotobaWhisper + LLM 全掛 GPU（選單第 3 項） |
 | `config.song.json` | 歌曲模式：人聲分離 + 副歌不丟棄（選單第 4 項） |
-| `glossary.json` | 共用固定譯法名詞表（四份設定檔透過 `translate.glossary_path` 引用） |
-| `replay_log.py` | 離線回放 `transcript/*.log`（支援單檔／多檔批次），對比短句合併與翻譯效果 |
+| `glossary.json` | 共用術語表（四份設定檔透過 `translate.glossary_path` 引用；支援新陣列格式 `term`/`translation`/`misheard` 與舊鍵值對格式） |
+| `replay_log.py` | 離線回放 `transcript/*.log`（支援單檔／多檔批次與 `--glossary` 覆寫詞表），對比短句合併、誤辨修正與翻譯效果 |
 | `vocal_sep.py` | MDX-Net（UVR）ONNX 人聲分離模組（numpy + onnxruntime，不依賴 torch） |
 | `models\separation\` | 分離模型（首次使用自動下載） |
 | `setup_env.bat` | 環境建置 |
